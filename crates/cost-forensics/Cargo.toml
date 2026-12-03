@@ -1,0 +1,21 @@
+[package]
+name = "cost-forensics"
+description = "Root-cause cost forensics for Claude Code sessions: cache cliffs, advisor share, prefix tax, tier jumps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "cost-forensics"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+claude-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
