@@ -193,7 +193,11 @@ active in the last 7 days. `session` adds a per-turn table.
   `usage.cache_creation.ephemeral_{5m,1h}_input_tokens`. A legacy entry without
   that breakdown counts as 5m, the API default. The top-level `usage` is the
   executor's. `usage.iterations[]` entries of type `advisor_message` are billed
-  separately at their own `model`'s rates.
+  separately at their own `model`'s rates. Entries of type `message` are the
+  executor's individual API calls: each is priced on its own (context tiers
+  apply per call, never to the summed roll-up), context metrics use the
+  largest single call's prompt, and the top-level 5m/1h split is rebuilt from
+  them because the API keeps only the first iteration's split.
 - **Pricing** is a port of Tandem's `usagePricing.ts`:
   - context tiers (`*_above_<N>k_tokens`) bill every token of a request above
     the threshold;

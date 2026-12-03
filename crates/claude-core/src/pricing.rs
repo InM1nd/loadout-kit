@@ -138,6 +138,24 @@ pub fn price(rate: &ModelRate, t: &TokenCounts, fast: bool) -> Priced {
     }
 }
 
+/// Price a turn's executor API calls one by one and sum them: each call
+/// has its own prompt, so context tiers apply per call, never to the
+/// multi-call roll-up. `applied` is the rate of the largest call.
+pub fn price_calls(rate: &ModelRate, calls: &[TokenCounts], fast: bool) -> Priced {
+    let context = calls.iter().map(TokenCounts::prefix).max().unwrap_or(0);
+    let mut out = Priced {
+        cost: CategoryCost::default(),
+        applied: rate.rates_at(fast, context),
+        untiered_cost: 0.0,
+    };
+    for t in calls {
+        let p = price(rate, t, fast);
+        out.cost.add(&p.cost);
+        out.untiered_cost += p.untiered_cost;
+    }
+    out
+}
+
 /// Model names that are never billed or are generation-ambiguous.
 const UNPRICEABLE_MODELS: &[&str] = &[
     "<synthetic>",

@@ -41,8 +41,11 @@ pub struct Turn {
     /// First and last streamed entry of this message (Unix ms).
     pub first_ms: i64,
     pub last_ms: i64,
-    /// Executor tokens: the top-level `usage`.
+    /// Executor tokens: the top-level `usage` (every executor call summed).
     pub usage: TokenCounts,
+    /// `usage.iterations[]` entries with `type == "message"`: one per executor
+    /// API call. Empty for legacy transcripts without `iterations[]`.
+    pub executor_iterations: Vec<TokenCounts>,
     /// `usage.speed == "fast"`.
     pub fast: bool,
     /// `usage.iterations[]` entries with `type == "advisor_message"`.
@@ -50,6 +53,22 @@ pub struct Turn {
 }
 
 impl Turn {
+    /// Executor API calls to price and measure one by one: the iterations,
+    /// or the top-level `usage` when there are none.
+    pub fn executor_calls(&self) -> &[TokenCounts] {
+        if self.executor_iterations.is_empty() {
+            std::slice::from_ref(&self.usage)
+        } else {
+            &self.executor_iterations
+        }
+    }
+
+    /// Prompt size of the largest single executor call. The top-level
+    /// `usage` sums every call, so its prefix overstates the context.
+    pub fn context(&self) -> u64 {
+        self.usage.context(&self.executor_iterations)
+    }
+
     /// TTL the request wrote its cache with, if it wrote any.
     pub fn observed_ttl(&self) -> Option<Ttl> {
         if self.usage.cache_creation_1h > 0 {
@@ -291,13 +310,15 @@ fn parse_turn(event: &Value, file_agent: Option<&str>) -> Option<Turn> {
             tokens: TokenCounts::from_usage(it),
         })
         .collect();
+    let (usage_counts, executor_iterations) = TokenCounts::from_usage_with_iterations(usage);
     Some(Turn {
         key,
         model: model.to_owned(),
         agent_id,
         first_ms: ts,
         last_ms: ts,
-        usage: TokenCounts::from_usage(usage),
+        usage: usage_counts,
+        executor_iterations,
         fast: usage.get("speed").and_then(Value::as_str) == Some("fast"),
         advisor,
     })
@@ -347,6 +368,12 @@ pub fn parse_session(files: &SessionFiles) -> Result<Session> {
                     held.first_ms = held.first_ms.min(turn.first_ms);
                     held.last_ms = held.last_ms.max(turn.last_ms);
                     max_counts(&mut held.usage, &turn.usage);
+                    for (j, it) in turn.executor_iterations.into_iter().enumerate() {
+                        match held.executor_iterations.get_mut(j) {
+                            Some(h) => max_counts(h, &it),
+                            None => held.executor_iterations.push(it),
+                        }
+                    }
                     held.fast |= turn.fast;
                     for (j, call) in turn.advisor.into_iter().enumerate() {
                         match held.advisor.get_mut(j) {
@@ -466,6 +493,32 @@ mod tests {
     }
 
     #[test]
+    fn multi_iteration_turn_keeps_per_call_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("p/s.jsonl");
+        let usage = crate::usage::tests::REAL_ADVISOR_USAGE;
+        // Streamed twice: per-iteration channels fold by max like the top level.
+        write(
+            &p,
+            &[
+                line("m1", "r1", "2026-12-03T10:00:00Z", usage),
+                line("m1", "r1", "2026-12-03T10:00:04Z", usage),
+            ],
+        );
+        let s = parse_session(&discover_path(&p, None).unwrap()[0]).unwrap();
+        assert_eq!(s.turns.len(), 1);
+        let t = &s.turns[0];
+        assert_eq!(t.executor_iterations.len(), 2);
+        assert_eq!(t.executor_calls(), &t.executor_iterations[..]);
+        assert_eq!(t.usage.cache_creation_1h, 4616);
+        assert_eq!(t.usage.cache_creation_5m, 0);
+        assert_eq!(t.usage.prefix(), 162_753, "roll-up sums both calls");
+        assert_eq!(t.context(), 82_218, "one call's prompt, not the sum");
+        assert_eq!(t.advisor.len(), 1);
+        assert_eq!(t.advisor[0].tokens.input, 80_689);
+    }
+
+    #[test]
     fn extracts_advisor_iterations_and_legacy() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("p/s.jsonl");
@@ -494,5 +547,8 @@ mod tests {
         assert_eq!(t.advisor[0].model.as_deref(), Some("claude-fable-5-2"));
         assert_eq!(t.advisor[0].tokens.cache_read, 900);
         assert!(s.turns[1].advisor.is_empty());
+        assert!(s.turns[1].executor_iterations.is_empty());
+        assert_eq!(s.turns[1].executor_calls(), &[s.turns[1].usage]);
+        assert_eq!(s.turns[1].context(), s.turns[1].usage.prefix());
     }
 }

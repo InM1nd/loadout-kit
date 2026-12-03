@@ -149,7 +149,7 @@ fn price_turn(rates: Option<&Rates>, t: &Turn, unpriced: &mut BTreeSet<String>) 
     };
     match rates.get(&t.model) {
         Some(rate) => {
-            let p = pricing::price(rate, &t.usage, t.fast);
+            let p = pricing::price_calls(rate, t.executor_calls(), t.fast);
             c.exec = p.cost;
             c.rates = Some(p.applied.rates);
             c.untiered = Some(rate.untiered(t.fast));
@@ -323,14 +323,19 @@ pub fn analyze(sessions: &[Session], rates: Option<&Rates>, opts: &Options) -> R
                 .iter()
                 .map(|t| price_turn(rates, t, &mut acc.unpriced))
                 .collect();
-            let p1 = turns[0].usage.prefix();
+            let p1 = turns[0].context();
             if agent.is_none() {
                 turn1 = p1;
                 acc.turn1.push(p1);
             }
             chain(&mut acc, s, agent, &turns, &costs, opts);
             for (t, c) in turns.iter().zip(&costs).skip(1) {
-                let tokens = p1.min(t.usage.cache_read);
+                // Every executor call re-reads the Turn-1 prefix.
+                let tokens: u64 = t
+                    .executor_calls()
+                    .iter()
+                    .map(|u| p1.min(u.cache_read))
+                    .sum();
                 tax_tokens += tokens;
                 tax_usd += tokens as f64 * c.rates.map_or(0.0, |r| r.cache_read);
             }
@@ -355,12 +360,12 @@ fn chain(
     costs: &[TurnCost],
     opts: &Options,
 ) {
-    let p1 = turns[0].usage.prefix();
+    let p1 = turns[0].context();
     let mut ttl: Option<Ttl> = None;
     let mut ttls = BTreeSet::new();
     let mut cliff_idx: Vec<usize> = Vec::new();
     let mut ping = vec![false; turns.len()];
-    let (mut last_real_end, mut last_real_ctx) = (turns[0].last_ms, turns[0].usage.prefix());
+    let (mut last_real_end, mut last_real_ctx) = (turns[0].last_ms, turns[0].context());
     let mut tier = TierChain {
         turn1_prefix: p1,
         first_prefix: 0,
@@ -389,7 +394,7 @@ fn chain(
         let mut flags: Vec<&str> = Vec::new();
         if i > 0 {
             let prev = turns[i - 1];
-            let prev_ctx = prev.usage.prefix();
+            let prev_ctx = prev.context();
             if let Some(ttl) = ttl {
                 let u = &t.usage;
                 if gap > ttl.ms()
@@ -450,23 +455,23 @@ fn chain(
         }
         if !ping[i] {
             last_real_end = t.last_ms;
-            last_real_ctx = t.usage.prefix();
+            last_real_ctx = t.context();
         }
         if let Some(thr) = c.tier {
             flags.push("tier");
             acc.tier_turns += 1;
             acc.tier_surcharge += c.exec_surcharge + c.advisor_surcharge;
             if tier.tiered.is_empty() {
-                tier.first_prefix = t.usage.prefix();
+                tier.first_prefix = t.context();
                 tier.untiered = c.untiered;
                 acc.tier_rows.push((
                     0.0,
                     json!({"session": s.id, "agent": agent, "turn": i, "at": ts(t.first_ms),
-                           "promptTokens": t.usage.prefix(), "thresholdTokens": thr}),
+                           "promptTokens": t.context(), "thresholdTokens": thr}),
                 ));
             }
             tier.tiered
-                .push((t.usage.prefix(), thr, c.exec_surcharge, c.advisor_surcharge));
+                .push((t.context(), thr, c.exec_surcharge, c.advisor_surcharge));
         }
         if let Some(o) = t.observed_ttl() {
             ttl = Some(o);
@@ -495,10 +500,12 @@ fn chain(
             for j in ci..end {
                 let r = costs[j].rates.map_or(0.0, |r| r.cache_read);
                 if j > ci {
-                    cf.later_reads.push((turns[j].usage.cache_read, r));
+                    let calls = turns[j].executor_calls();
+                    cf.later_reads
+                        .extend(calls.iter().map(|u| (u.cache_read, r)));
                 }
                 if costs[j].advisor > 0.0 {
-                    cf.advisor.push((costs[j].advisor, turns[j].usage.prefix()));
+                    cf.advisor.push((costs[j].advisor, turns[j].context()));
                 }
             }
         }
@@ -817,6 +824,66 @@ mod tests {
         assert_eq!(r.status, "inconclusive");
         assert!(r.reason.contains("advisor=off"), "{}", r.reason);
         assert_eq!(r.assumptions.observed_ttl, "1h");
+    }
+
+    /// Real advisor turn (claude-opus-5-5, two executor calls of ~80k each).
+    const REAL_ADVISOR_USAGE: &str = r#"{"input_tokens":4,"cache_creation_input_tokens":4616,"cache_read_input_tokens":158133,"output_tokens":339,"cache_creation":{"ephemeral_1h_input_tokens":2933,"ephemeral_5m_input_tokens":0},"iterations":[{"type":"message","input_tokens":2,"output_tokens":182,"cache_read_input_tokens":77600,"cache_creation_input_tokens":2933,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":2933}},{"type":"advisor_message","model":"claude-opus-5-5","input_tokens":80689,"output_tokens":5488,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},{"type":"message","input_tokens":2,"output_tokens":157,"cache_read_input_tokens":80533,"cache_creation_input_tokens":1683,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1683}}]}"#;
+
+    #[test]
+    fn multi_iteration_turn_prices_each_call_without_false_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("p/s.jsonl");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(
+            &p,
+            format!(
+                r#"{{"type":"assistant","timestamp":"2026-12-03T10:00:00Z","requestId":"r1","message":{{"id":"m1","model":"claude-opus-5-5","usage":{REAL_ADVISOR_USAGE}}}}}"#
+            ),
+        )
+        .unwrap();
+        let files = claude_core::transcript::discover_path(&p, None).unwrap();
+        let sessions = vec![claude_core::transcript::parse_session(&files[0]).unwrap()];
+        // A 100k-tiered model: 5x input above 100k prompt tokens.
+        let rates = Rates::from_bytes(
+            br#"{"claude-opus-5-5":{"input_cost_per_token":1e-6,"output_cost_per_token":5e-6,
+                "cache_read_input_token_cost":1e-7,"cache_creation_input_token_cost":1.25e-6,
+                "cache_creation_input_token_cost_above_1hr":2e-6,
+                "input_cost_per_token_above_100k_tokens":5e-6}}"#,
+            "test".into(),
+            "2026-12-03T00:00:00Z".into(),
+        )
+        .unwrap();
+        let t = &sessions[0].turns[0];
+        let rate = rates.get(&t.model).unwrap();
+        assert_eq!(
+            rate.rates_at(false, t.usage.prefix()).tier_threshold,
+            Some(100_000),
+            "the 162k roll-up alone would wrongly cross the tier"
+        );
+
+        let r = analyze(&sessions, Some(&rates), &Options::default());
+        assert!(
+            r.causes.iter().all(|c| c.kind != "context_tier_jump"),
+            "each call is under 100k: no tier surcharge"
+        );
+        assert!(
+            r.recommendations
+                .iter()
+                .all(|c| c.kind != "fresh_thread_before_tier")
+        );
+        // Both executor calls at base rates, 1h writes at the 1h rate.
+        let exec = (2.0 + 2.0) * 1e-6
+            + (77_600.0 + 80_533.0) * 1e-7
+            + (2933.0 + 1683.0) * 2e-6
+            + (182.0 + 157.0) * 5e-6;
+        let advisor = 80_689.0 * 1e-6 + 5488.0 * 5e-6;
+        assert_eq!(r.summary.executor_cost_usd, usd(exec));
+        assert_eq!(r.summary.advisor_cost_usd, usd(advisor));
+        assert_eq!(r.summary.total_cost_usd, usd(exec + advisor));
+        let e = r.summary.executor_tokens;
+        assert_eq!((e.cache_creation_1h, e.cache_creation_5m), (4616, 0));
+        assert_eq!(e.cache_read, 158_133);
+        assert_eq!(r.summary.avg_turn1_prefix_tokens, 82_218);
     }
 
     #[test]

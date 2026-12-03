@@ -268,7 +268,7 @@ fn cli_missing_rates_and_tandem_cache() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["rates"]["fetchedAt"], "2026-12-03T14:50:00Z");
     assert!(v["summary"]["totalCostUsd"].as_f64().unwrap() > 0.0);
-    assert_eq!(v["turns"].as_array().unwrap().len(), 12);
+    assert_eq!(v["turns"].as_array().unwrap().len(), 13);
 
     // Human output and an empty default projects root never crash.
     let (ok, out, err) = run(home.path(), &["analyze"]);

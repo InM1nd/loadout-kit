@@ -106,6 +106,27 @@ def counts(u):
             "cc": cc, "c1": c1, "out": u.get("output_tokens", 0)}
 
 
+def executor(u):
+    """Top-level counts plus one entry per executor ("message") iteration.
+
+    The API keeps only the first iteration's TTL split at the top level, so
+    the 1h count is rebuilt from the iterations when their writes agree.
+    """
+    top = counts(u)
+    its = [counts(it) for it in u.get("iterations", []) if it.get("type") == "message"]
+    if its and sum(i["cc"] for i in its) == top["cc"] and sum(i["c1"] for i in its) >= top["c1"]:
+        top["c1"] = sum(i["c1"] for i in its)
+    return top, its
+
+
+def calls(t):
+    return t["its"] or [t["u"]]
+
+
+def context(t):
+    return max(prefix(c) for c in calls(t))
+
+
 def load_turns():
     files = [(None, os.path.join(HERE, "transcript.jsonl"))]
     for p in sorted(glob.glob(os.path.join(HERE, "transcript", "subagents", "*.jsonl"))):
@@ -126,12 +147,18 @@ def load_turns():
             u = m["usage"]
             adv = [{"model": it.get("model"), **counts(it)} for it in u.get("iterations", [])
                    if it.get("type") == "advisor_message"]
+            top, its = executor(u)
             t = {"agent": e.get("agentId", agent), "model": m["model"], "first": ms(e["timestamp"]),
-                 "last": ms(e["timestamp"]), "u": counts(u), "fast": u.get("speed") == "fast", "adv": adv}
+                 "last": ms(e["timestamp"]), "u": top, "its": its, "fast": u.get("speed") == "fast", "adv": adv}
             if key in turns:
                 h = turns[key]
                 h["first"], h["last"] = min(h["first"], t["first"]), max(h["last"], t["last"])
                 h["u"] = {k: max(h["u"][k], t["u"][k]) for k in h["u"]}
+                for j, it in enumerate(t["its"]):
+                    if j < len(h["its"]):
+                        h["its"][j] = {k: max(h["its"][j][k], it[k]) for k in it}
+                    else:
+                        h["its"].append(it)
             else:
                 turns[key] = t
     chains = {}
@@ -154,7 +181,7 @@ def main():
     exec_cost = adv_cost = tax = tier_sur = ping_spent = ping_saved = 0.0
     cliffs, turn_rows, tier_chains, adv_by_model = [], [], [], {}
     for chain in chains:
-        p1 = prefix(chain[0]["u"])
+        p1 = context(chain[0])
         ttl = None
         last_real_end, last_real_ctx = chain[0]["last"], p1
         pings = [False] * len(chain)
@@ -163,10 +190,12 @@ def main():
         for i, t in enumerate(chain):
             u = t["u"]
             rate = lookup(table, t["model"])
-            r, thr = rates_at(rate, t["fast"], prefix(u))
-            c = cost(r, u)
+            # Each executor call is its own request: tiers apply per call.
+            r, thr = rates_at(rate, t["fast"], context(t))
+            parts = [cost(rates_at(rate, t["fast"], prefix(x))[0], x) for x in calls(t)]
+            c = {k: sum(p[k] for p in parts) for k in parts[0]}
             untiered = scale(rate["std"], rate["mult"]) if t["fast"] and rate["mult"] else rate["std"]
-            sur = total(c) - total(cost(untiered, u))
+            sur = total(c) - sum(total(cost(untiered, x)) for x in calls(t))
             a_cost = a_sur = 0.0
             for a in t["adv"]:
                 arate = lookup(table, a["model"] or t["model"])
@@ -181,10 +210,10 @@ def main():
             turn_rows.append({"agent": t["agent"], "turn": i, "costUsd": total(c), "advisorCostUsd": a_cost,
                               "tierThresholdTokens": thr})
             if i > 0:
-                tax += min(p1, u["read"]) * r["read"]
+                tax += sum(min(p1, x["read"]) for x in calls(t)) * r["read"]
                 prev = chain[i - 1]
                 gap = t["first"] - prev["last"]
-                pctx = prefix(prev["u"])
+                pctx = context(prev)
                 if ttl is not None:
                     if gap > ttl and pctx >= 2048 and u["cc"] >= 0.5 * pctx:
                         wt = min(u["cc"], pctx)
@@ -198,19 +227,20 @@ def main():
                         w = r["w1"] if ttl == 3_600_000 else r["w5"]
                         ping_saved += min(u["read"], last_real_ctx) * (w - r["read"])
             if not pings[i]:
-                last_real_end, last_real_ctx = t["last"], prefix(u)
+                last_real_end, last_real_ctx = t["last"], context(t)
             if thr is not None:
                 tier_sur += sur + a_sur
                 if tier["first"] is None:
-                    tier["first"], tier["untiered"] = prefix(u), untiered
-                tier["tiered"].append((prefix(u), thr, sur, a_sur))
+                    tier["first"], tier["untiered"] = context(t), untiered
+                tier["tiered"].append((context(t), thr, sur, a_sur))
             ttl = ttl_of(u) or ttl
         for cl in cliffs:
             if cl["chain"] is chain:
                 nxt = [c2["i"] for c2 in cliffs if c2["chain"] is chain and c2["i"] > cl["i"]]
                 end = min(nxt) if nxt else len(chain)
-                cl["later"] = [(chain[j]["u"]["read"], priced[j][0]["read"]) for j in range(cl["i"] + 1, end)]
-                cl["adv"] = [(priced[j][2], prefix(chain[j]["u"])) for j in range(cl["i"], end) if priced[j][2] > 0]
+                cl["later"] = [(x["read"], priced[j][0]["read"]) for j in range(cl["i"] + 1, end)
+                               for x in calls(chain[j])]
+                cl["adv"] = [(priced[j][2], context(chain[j])) for j in range(cl["i"], end) if priced[j][2] > 0]
         if tier["tiered"]:
             tier_chains.append(tier)
 
@@ -244,7 +274,7 @@ def main():
     out = {
         "summary": {"totalTurns": sum(len(c) for c in chains), "totalCostUsd": r6(tot),
                     "executorCostUsd": r6(exec_cost), "advisorCostUsd": r6(adv_cost),
-                    "avgTurn1PrefixTokens": prefix(chains[0][0]["u"])},
+                    "avgTurn1PrefixTokens": context(chains[0][0])},
         "turns": [{**t, "costUsd": r6(t["costUsd"]), "advisorCostUsd": r6(t["advisorCostUsd"])} for t in turn_rows],
         "causes": {
             "cache_cliff": {"costUsd": r6(sum(c["wasted"] for c in cliffs)), "occurrences": len(cliffs)},

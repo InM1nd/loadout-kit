@@ -1,9 +1,9 @@
 {
   "summary": {
-    "totalTurns": 12,
-    "totalCostUsd": 4.574652,
-    "executorCostUsd": 4.079012,
-    "advisorCostUsd": 0.49564,
+    "totalTurns": 13,
+    "totalCostUsd": 5.064063,
+    "executorCostUsd": 4.088423,
+    "advisorCostUsd": 0.97564,
     "avgTurn1PrefixTokens": 20003
   },
   "turns": [
@@ -80,13 +80,20 @@
     {
       "agent": "a9f00dbeef1234567",
       "turn": 1,
+      "costUsd": 0.009411,
+      "advisorCostUsd": 0.48,
+      "tierThresholdTokens": null
+    },
+    {
+      "agent": "a9f00dbeef1234567",
+      "turn": 2,
       "costUsd": 0.057602,
       "advisorCostUsd": 0.0,
       "tierThresholdTokens": 100000
     },
     {
       "agent": "a9f00dbeef1234567",
-      "turn": 2,
+      "turn": 3,
       "costUsd": 0.063752,
       "advisorCostUsd": 0.0,
       "tierThresholdTokens": 100000
@@ -98,13 +105,13 @@
       "occurrences": 2
     },
     "advisor_share": {
-      "costUsd": 0.49564,
+      "costUsd": 0.97564,
       "byModel": {
-        "claude-fable-5-2": 0.49564
+        "claude-fable-5-2": 0.97564
       }
     },
     "static_prefix_tax": {
-      "costUsd": 0.048606
+      "costUsd": 0.048846
     },
     "context_tier_jump": {
       "costUsd": 1.322961,

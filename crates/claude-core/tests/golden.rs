@@ -41,7 +41,7 @@ fn per_turn_costs_match_oracle() {
             let want = &rows[i];
             assert_eq!(want["agent"].as_str(), agent, "row {i}");
             assert_eq!(want["turn"], n);
-            let p = pricing::price(rates.get(&t.model).unwrap(), &t.usage, t.fast);
+            let p = pricing::price_calls(rates.get(&t.model).unwrap(), t.executor_calls(), t.fast);
             let a: f64 = t
                 .advisor
                 .iter()
@@ -94,6 +94,6 @@ fn observed_ttls_per_thread() {
         "subagent writes 5m"
     );
     // Legacy entry without a cache_creation breakdown defaults to 5m.
-    assert_eq!(chains[1].1[2].observed_ttl(), Some(Ttl::FiveMinutes));
+    assert_eq!(chains[1].1[3].observed_ttl(), Some(Ttl::FiveMinutes));
     assert_eq!(chains[0].1[2].advisor.len(), 1);
 }
