@@ -65,8 +65,8 @@ pub struct MessageUsage {
     pub model: Option<String>,
     /// Top-level `usage` as reported.
     pub usage: TokenCounts,
-    /// Sum of executor iterations (`type != "advisor_message"`), or the
-    /// top-level usage when no `iterations[]` are present.
+    /// Executor tokens. The top-level `usage` is the executor's alone; advisor
+    /// calls appear only in `iterations[]` (same rule as Tandem's parser).
     pub executor: TokenCounts,
     /// Sum of `advisor_message` iterations.
     pub advisor: TokenCounts,
@@ -105,27 +105,18 @@ impl UsageReport {
 fn message_usage(msg: &Value) -> Option<MessageUsage> {
     let u = msg.get("usage")?;
     let usage = TokenCounts::from_usage(u);
-    let mut executor = TokenCounts::default();
     let mut advisor = TokenCounts::default();
     let iterations = u.get("iterations").and_then(Value::as_array);
-    match iterations {
-        Some(its) if !its.is_empty() => {
-            for it in its {
-                let c = TokenCounts::from_usage(it);
-                if it.get("type").and_then(Value::as_str) == Some("advisor_message") {
-                    advisor.add(&c);
-                } else {
-                    executor.add(&c);
-                }
-            }
+    for it in iterations.into_iter().flatten() {
+        if it.get("type").and_then(Value::as_str) == Some("advisor_message") {
+            advisor.add(&TokenCounts::from_usage(it));
         }
-        _ => executor = usage,
     }
     Some(MessageUsage {
         id: msg.get("id").and_then(Value::as_str).map(str::to_owned),
         model: msg.get("model").and_then(Value::as_str).map(str::to_owned),
         usage,
-        executor,
+        executor: usage,
         advisor,
         iterations: iterations.map_or(0, Vec::len),
     })
@@ -225,9 +216,9 @@ mod tests {
         let r = parse_str(&line).unwrap();
         let m = &r.messages[0];
         assert_eq!(m.iterations, 3);
-        assert_eq!(m.executor.input, 5);
-        assert_eq!(m.executor.output, 6);
-        assert_eq!(m.executor.cache_read, 100);
+        // Top-level usage is the executor's; advisor tokens are extra.
+        assert_eq!(m.executor, m.usage);
+        assert_eq!(m.executor.input, 10);
         assert_eq!(m.advisor.input, 6);
         assert_eq!(m.advisor.output, 15);
         assert_eq!(m.advisor.cache_creation_1h, 8);

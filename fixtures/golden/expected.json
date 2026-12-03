@@ -1,0 +1,129 @@
+{
+  "summary": {
+    "totalTurns": 12,
+    "totalCostUsd": 4.574652,
+    "executorCostUsd": 4.079012,
+    "advisorCostUsd": 0.49564,
+    "avgTurn1PrefixTokens": 20003
+  },
+  "turns": [
+    {
+      "agent": null,
+      "turn": 0,
+      "costUsd": 0.168012,
+      "advisorCostUsd": 0.0,
+      "tierThresholdTokens": null
+    },
+    {
+      "agent": null,
+      "turn": 1,
+      "costUsd": 0.088016,
+      "advisorCostUsd": 0.0,
+      "tierThresholdTokens": null
+    },
+    {
+      "agent": null,
+      "turn": 2,
+      "costUsd": 0.490608,
+      "advisorCostUsd": 0.3696,
+      "tierThresholdTokens": null
+    },
+    {
+      "agent": null,
+      "turn": 3,
+      "costUsd": 0.042608,
+      "advisorCostUsd": 0.0,
+      "tierThresholdTokens": null
+    },
+    {
+      "agent": null,
+      "turn": 4,
+      "costUsd": 0.696008,
+      "advisorCostUsd": 0.0,
+      "tierThresholdTokens": null
+    },
+    {
+      "agent": null,
+      "turn": 5,
+      "costUsd": 2.135216,
+      "advisorCostUsd": 0.12604,
+      "tierThresholdTokens": 200000
+    },
+    {
+      "agent": null,
+      "turn": 6,
+      "costUsd": 0.111216,
+      "advisorCostUsd": 0.0,
+      "tierThresholdTokens": 200000
+    },
+    {
+      "agent": null,
+      "turn": 7,
+      "costUsd": 0.086758,
+      "advisorCostUsd": 0.0,
+      "tierThresholdTokens": 200000
+    },
+    {
+      "agent": null,
+      "turn": 8,
+      "costUsd": 0.137616,
+      "advisorCostUsd": 0.0,
+      "tierThresholdTokens": 200000
+    },
+    {
+      "agent": "a9f00dbeef1234567",
+      "turn": 0,
+      "costUsd": 0.0016,
+      "advisorCostUsd": 0.0,
+      "tierThresholdTokens": null
+    },
+    {
+      "agent": "a9f00dbeef1234567",
+      "turn": 1,
+      "costUsd": 0.057602,
+      "advisorCostUsd": 0.0,
+      "tierThresholdTokens": 100000
+    },
+    {
+      "agent": "a9f00dbeef1234567",
+      "turn": 2,
+      "costUsd": 0.063752,
+      "advisorCostUsd": 0.0,
+      "tierThresholdTokens": 100000
+    }
+  ],
+  "causes": {
+    "cache_cliff": {
+      "costUsd": 0.721091,
+      "occurrences": 2
+    },
+    "advisor_share": {
+      "costUsd": 0.49564,
+      "byModel": {
+        "claude-fable-5-2": 0.49564
+      }
+    },
+    "static_prefix_tax": {
+      "costUsd": 0.048606
+    },
+    "context_tier_jump": {
+      "costUsd": 1.322961,
+      "occurrences": 6
+    },
+    "cache_keepalive": {
+      "spentUsd": 0.086758,
+      "avoidedRewriteUsd": 3.3774,
+      "netUsd": 3.290642
+    }
+  },
+  "recommendations": {
+    "fresh_thread_after_cliff": {
+      "savingsUsdMin": -0.138512,
+      "savingsUsdMax": 0.45115
+    },
+    "fresh_thread_before_tier": {
+      "savingsUsdMin": 0.590191,
+      "savingsUsdMax": 1.022246
+    }
+  }
+}

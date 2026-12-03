@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/claude-core", "crates/loadout"]
+members = ["crates/claude-core", "crates/loadout", "crates/cost-forensics"]
 
 [workspace.package]
 version = "0.1.0"
