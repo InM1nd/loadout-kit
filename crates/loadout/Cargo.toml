@@ -1,0 +1,24 @@
+[package]
+name = "loadout"
+description = "Declarative Claude Code loadout manager: check, probe, import, plan, apply, revert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "loadout"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+claude-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+similar.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

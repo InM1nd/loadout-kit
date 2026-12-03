@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/claude-core", "crates/loadout"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+similar = "2"
+tempfile = "3"
+toml = "0.8"
+claude-core = { path = "crates/claude-core" }
+
+[profile.release]
+strip = true
