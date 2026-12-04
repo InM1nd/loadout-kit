@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::manifest::{Layer, McpEntry, McpSpec, Resolved};
-use crate::secrets::EnvLookup;
+use crate::secrets::{self, EnvLookup};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
@@ -134,13 +134,21 @@ impl Change {
                 key,
                 want,
                 actual,
-            } => d(
-                "env_mismatch",
-                key,
-                want,
-                actual.as_deref().unwrap_or("<unset>"),
-                scope.cli(),
-            ),
+            } => {
+                let hide_values = secrets::settings_env_secret(key, want).is_some()
+                    || actual
+                        .as_deref()
+                        .is_some_and(|value| secrets::settings_env_secret(key, value).is_some());
+                d(
+                    "env_mismatch",
+                    key,
+                    if hide_values { "<redacted>" } else { want },
+                    actual.as_deref().map_or("<unset>", |value| {
+                        if hide_values { "<redacted>" } else { value }
+                    }),
+                    scope.cli(),
+                )
+            }
             Self::SkillMissing { name } => d("skill_missing", name, "present", "missing", "user"),
         }
     }

@@ -144,12 +144,7 @@ pub fn run(ctx: &Ctx, opts: &ProbeOptions) -> Result<ProbeResult> {
     let cmd = Cmd::claude(probe_cmd(opts.model)).cwd(opts.project.map(Path::to_path_buf));
     let out = ctx.runner.run(&cmd)?;
     if !out.success() {
-        bail!(
-            "`{}` failed (exit {}): {}",
-            cmd.display(),
-            out.code,
-            out.stderr.trim()
-        );
+        bail!("Claude Code probe failed (exit {})", out.code);
     }
     let report = usage::parse_str(&out.stdout)?;
     let Some(prefix) = report.turn1_prefix_tokens() else {
@@ -276,6 +271,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(err.to_string().contains("boom"));
+        assert!(err.to_string().contains("exit 1"));
+        assert!(!err.to_string().contains("boom"));
     }
 }

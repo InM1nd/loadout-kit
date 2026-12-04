@@ -22,8 +22,10 @@ loadout revert                   # undo the last apply
 
 ## Install
 
+Build with Rust 1.88 or later on macOS or Linux, including WSL.
+
 ```sh
-cargo build --release
+cargo build --locked --release
 cp target/release/loadout target/release/cost-forensics ~/.local/bin/
 ```
 
@@ -132,6 +134,10 @@ runtime error), `2` for drift, `3` for over_budget.
 
 ### `probe [--model haiku] [--project P] [--baseline N | --set-baseline] [--json]`
 
+`probe` runs one real Claude Code turn and consumes Claude usage. It runs with
+your active Claude Code configuration, which may start plugins, run hooks, and
+connect to MCP servers. Use `check` for an offline estimate.
+
 Runs `claude -p "Reply with just: ok" --model <m> --max-turns 1 --verbose
 --output-format stream-json --no-session-persistence`. It parses the Turn-1
 prefix (`input + cache_creation + cache_read`) and reads the loaded plugins,
@@ -139,14 +145,18 @@ skills and MCP servers from the `init` event. The result is cached in
 `~/.cache/loadout-kit/probes.json`, keyed by the fingerprint of every active
 component version: plugin `version+gitCommitSha`, and the sha256 of each skill,
 memory file and MCP spec. The delta is the prefix minus `--baseline`, or minus
-the stored baseline. This is the only command that calls the API.
+the stored baseline.
 
 ### `import [--host H] [--project P] [--diff]`
 
 Reads the live config and prints a proposed `loadout.toml`. If the manifest
-already exists, it prints a unified diff instead. It never writes anything.
+already exists, it prints a unified diff for a valid manifest without detected
+secrets. Otherwise it prints the full proposal. It never writes anything.
 Literal MCP secrets are rewritten to `${VAR}`, and each rewrite is listed on
-stderr and in a header comment. With `--host`, user MCP servers go under
+stderr and in a header comment. Suspected secrets in settings `env` are omitted.
+Keep those variables in your external environment or an unmanaged Claude Code
+configuration. The settings `env` sections are written verbatim.
+With `--host`, user MCP servers go under
 `[host.<name>.mcp]`, because their commands are machine-specific paths.
 
 ### `plan [--json]`
@@ -161,17 +171,23 @@ unexpanded.
 
 - Refuses on secret lint errors or unset `${VAR}`s, and without `--yes`.
 - Plugin and MCP changes run **only** through `claude plugin install|enable|disable`
-  and `claude mcp add-json|remove`. Expanded MCP JSON is piped through stdin, so
-  secrets never appear in `argv`. **`~/.claude.json` is never written.**
+  and `claude mcp add-json|remove`. MCP changes require Claude Code 2.1.327 or
+  later. Loadout passes MCP JSON via stdin with `${VAR}` references intact for
+  Claude Code to resolve at runtime. Claude Code manages `~/.claude.json`.
+- Loadout uses the default Claude Code profile. It refuses to run when
+  `CLAUDE_CONFIG_DIR` points to a different profile.
 - Only `settings.json` (`env`) and `<project>/.claude/settings.local.json`
   (`enabledPlugins`, `env`) are written, atomically, and other keys are kept.
+- `apply` and `revert` refuse symbolic links at settings file paths before
+  making changes. Settings written by loadout and backup files use mode `0600`.
 - Before any change, a backup goes to
   `~/.local/share/loadout-kit/backups/<UTC timestamp>/` (mode `0700`). It holds
   file copies plus a `backup.json` journal, updated after every step. The
   journal includes the specs of removed MCP servers, so revert can re-add them.
 - `revert` reverses the recorded CLI actions in reverse order
   (`uninstall --keep-data`, `enable`↔`disable`, `mcp remove`, `mcp add-json`),
-  then restores the files. A failed apply can be reverted the same way.
+  then restores the files. If a rollback command fails, retrying resumes from
+  that command. Claude Code does not restore OAuth logins for removed servers.
 
 Changes take effect in **new** Claude Code sessions.
 

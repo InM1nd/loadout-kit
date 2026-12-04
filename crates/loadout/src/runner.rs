@@ -133,6 +133,9 @@ impl MockRunner {
 impl CommandRunner for MockRunner {
     fn run(&self, cmd: &Cmd) -> Result<CmdOutput> {
         self.calls.borrow_mut().push(cmd.clone());
+        if cmd.args == ["--version"] {
+            return Ok(CmdOutput::ok("2.1.327 (Claude Code)"));
+        }
         Ok(self.replies.borrow_mut().pop_front().unwrap_or_default())
     }
 }

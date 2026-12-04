@@ -42,7 +42,7 @@ fn clean_env(
     env.iter()
         .filter(|(k, _)| k.as_str() != CONNECTORS_ENV)
         .filter(|(k, v)| {
-            let secret = secrets::looks_like_secret(v).is_some();
+            let secret = secrets::settings_env_secret(k, v).is_some();
             if secret {
                 warnings.push(format!(
                     "omitted {scope} env `{k}`: value looks like a secret"
