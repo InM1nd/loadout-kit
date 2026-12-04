@@ -6,8 +6,8 @@
 //! timestamped backup.
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -21,7 +21,7 @@ use crate::ctx::Ctx;
 use crate::manifest::{Manifest, McpEntry, Resolved};
 use crate::plan::{self, Action, Plan};
 use crate::runner::Cmd;
-use crate::secrets::{self, EnvLookup};
+use crate::secrets;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +51,8 @@ pub struct BackupRecord {
     pub project: Option<String>,
     pub files: Vec<FileBackup>,
     pub executed: Vec<Executed>,
+    #[serde(default)]
+    pub reversed_actions: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverted_at: Option<String>,
 }
@@ -75,8 +77,7 @@ pub enum ApplyOutcome {
     Applied { backup_id: String, actions: usize },
 }
 
-/// Refuse when the manifest has secret literals or references unset vars.
-pub fn preflight(ctx: &Ctx, m: &Manifest, r: &Resolved) -> Result<()> {
+pub fn require_clean_manifest(m: &Manifest) -> Result<()> {
     let errs = secrets::lint(m);
     if !errs.is_empty() {
         let lines: Vec<String> = errs
@@ -84,10 +85,16 @@ pub fn preflight(ctx: &Ctx, m: &Manifest, r: &Resolved) -> Result<()> {
             .map(|e| format!("{}.{}: {}", e.path, e.key, e.message))
             .collect();
         bail!(
-            "refusing to apply: secret lint errors in loadout.toml:\n  {}",
+            "secret lint errors in loadout.toml:\n  {}",
             lines.join("\n  ")
         );
     }
+    Ok(())
+}
+
+/// Refuse when the manifest has secret literals or references unset vars.
+pub fn preflight(ctx: &Ctx, m: &Manifest, r: &Resolved) -> Result<()> {
+    require_clean_manifest(m)?;
     let project_mcp = r.project.iter().flat_map(|p| p.layer.mcp.values());
     let entries: Vec<&McpEntry> = r.user.mcp.values().chain(project_mcp).collect();
     let missing: Vec<String> = secrets::required_vars(entries)
@@ -108,16 +115,18 @@ fn new_backup_dir(paths: &ClaudePaths) -> Result<(String, PathBuf)> {
     fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
     let base = time::compact(std::time::SystemTime::now());
     let mut id = base.clone();
-    let mut n = 1;
-    while root.join(&id).exists() {
-        n += 1;
-        id = format!("{base}-{n}");
+    let mut next = 2;
+    loop {
+        let dir = root.join(&id);
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok((id, dir)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                id = format!("{base}-{next}");
+                next += 1;
+            }
+            Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+        }
     }
-    let dir = root.join(&id);
-    fs::create_dir(&dir)?;
-    // Backups may hold MCP specs with secrets: owner-only.
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-    Ok((id, dir))
 }
 
 fn snapshot(dir: &Path, files: &[PathBuf]) -> Result<Vec<FileBackup>> {
@@ -125,16 +134,18 @@ fn snapshot(dir: &Path, files: &[PathBuf]) -> Result<Vec<FileBackup>> {
         .iter()
         .enumerate()
         .map(|(i, original)| {
-            let stored = if original.exists() {
-                let name = format!(
-                    "file-{i}-{}",
-                    original.file_name().unwrap_or_default().to_string_lossy()
-                );
-                fs::copy(original, dir.join(&name))
-                    .with_context(|| format!("backing up {}", original.display()))?;
-                Some(name)
-            } else {
-                None
+            let stored = match fs::read(original) {
+                Ok(contents) => {
+                    let name = format!(
+                        "file-{i}-{}",
+                        original.file_name().unwrap_or_default().to_string_lossy()
+                    );
+                    fsutil::write_atomic(&dir.join(&name), &contents)
+                        .with_context(|| format!("backing up {}", original.display()))?;
+                    Some(name)
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(e).with_context(|| format!("reading {}", original.display())),
             };
             Ok(FileBackup {
                 original: original.clone(),
@@ -144,10 +155,15 @@ fn snapshot(dir: &Path, files: &[PathBuf]) -> Result<Vec<FileBackup>> {
         .collect()
 }
 
-fn scoped(args: &[&str], scope: &str, project: &Option<PathBuf>) -> Cmd {
-    let mut v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    v.extend(["-s".into(), scope.into()]);
-    Cmd::claude(v).cwd(project.clone())
+fn scoped(command: &[&str], scope: &str, project: &Option<PathBuf>, args: &[&str]) -> Cmd {
+    Cmd::claude(
+        command
+            .iter()
+            .copied()
+            .chain(["-s", scope, "--"])
+            .chain(args.iter().copied()),
+    )
+    .cwd(project.clone())
 }
 
 fn merge_settings(path: &Path, f: impl FnOnce(&mut Map<String, Value>)) -> Result<()> {
@@ -180,48 +196,64 @@ fn merge_into<V: Clone + Into<Value>>(
 fn run_cli(ctx: &Ctx, cmd: &Cmd) -> Result<()> {
     let out = ctx.runner.run(cmd)?;
     if !out.success() {
-        bail!(
-            "`{}` failed (exit {}): {}",
-            cmd.display(),
-            out.code,
-            out.stderr.trim()
-        );
+        bail!("`{}` failed (exit {})", cmd.display(), out.code);
     }
     Ok(())
 }
 
+fn require_mcp_stdin(ctx: &Ctx) -> Result<()> {
+    let response = ctx.runner.run(&Cmd::claude(["--version"]))?;
+    let version = response
+        .stdout
+        .split_whitespace()
+        .next()
+        .unwrap_or_default();
+    let mut parts = version.split('.').map(str::parse::<u32>);
+    if let (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+        && response.success()
+        && (major, minor, patch) >= (2, 1, 327)
+    {
+        return Ok(());
+    }
+    bail!("MCP changes require Claude Code 2.1.327 or later for secure JSON input via stdin")
+}
+
 fn execute(ctx: &Ctx, action: &Action, live: &LiveConfig) -> Result<Option<Value>> {
-    let lookup = |k: &str| ctx.lookup(k);
     match action {
         Action::PluginInstall {
             plugin,
             scope,
             project,
-        } => run_cli(ctx, &scoped(&["plugin", "install", plugin], scope, project))?,
+        } => run_cli(
+            ctx,
+            &scoped(&["plugin", "install"], scope, project, &[plugin]),
+        )?,
         Action::PluginEnable {
             plugin,
             scope,
             project,
-        } => run_cli(ctx, &scoped(&["plugin", "enable", plugin], scope, project))?,
+        } => run_cli(
+            ctx,
+            &scoped(&["plugin", "enable"], scope, project, &[plugin]),
+        )?,
         Action::PluginDisable {
             plugin,
             scope,
             project,
-        } => run_cli(ctx, &scoped(&["plugin", "disable", plugin], scope, project))?,
+        } => run_cli(
+            ctx,
+            &scoped(&["plugin", "disable"], scope, project, &[plugin]),
+        )?,
         Action::McpAddJson {
             name,
             scope,
             project,
             spec,
         } => {
-            let expanded = expand_value(spec, &lookup)?;
-            // JSON goes through stdin so expanded secrets never appear in argv.
-            let cmd = scoped(&["mcp", "add-json"], scope, project);
-            let mut cmd = Cmd {
-                args: [cmd.args, vec![name.clone(), "-".into()]].concat(),
-                ..cmd
-            };
-            cmd = cmd.stdin(serde_json::to_string(&expanded)?);
+            // Claude Code expands references at runtime under its own credential policy.
+            let cmd = scoped(&["mcp", "add-json"], scope, project, &[name, "-"])
+                .stdin(serde_json::to_string(spec)?);
             run_cli(ctx, &cmd)?;
         }
         Action::McpRemove {
@@ -236,7 +268,7 @@ fn execute(ctx: &Ctx, action: &Action, live: &LiveConfig) -> Result<Option<Value
                     .as_ref()
                     .and_then(|p| p.local_mcp.get(name).cloned()),
             };
-            run_cli(ctx, &scoped(&["mcp", "remove", name], scope, project))?;
+            run_cli(ctx, &scoped(&["mcp", "remove"], scope, project, &[name]))?;
             return Ok(previous);
         }
         Action::SettingsEnvUpdate { path, set } => {
@@ -252,23 +284,6 @@ fn execute(ctx: &Ctx, action: &Action, live: &LiveConfig) -> Result<Option<Value
         })?,
     }
     Ok(None)
-}
-
-fn expand_value(v: &Value, lookup: &EnvLookup) -> Result<Value> {
-    Ok(match v {
-        Value::String(s) => Value::String(secrets::expand(s, lookup)?),
-        Value::Array(a) => Value::Array(
-            a.iter()
-                .map(|x| expand_value(x, lookup))
-                .collect::<Result<_>>()?,
-        ),
-        Value::Object(o) => Value::Object(
-            o.iter()
-                .map(|(k, x)| Ok((k.clone(), expand_value(x, lookup)?)))
-                .collect::<Result<_>>()?,
-        ),
-        other => other.clone(),
-    })
 }
 
 pub fn apply(
@@ -299,12 +314,22 @@ pub fn apply(
         bail!("refusing to apply without --yes (review the plan above, or use --dry-run)");
     }
 
-    let (id, dir) = new_backup_dir(&ctx.paths)?;
     // `claude plugin enable/disable` also edits settings.json, so it is always snapshotted.
     let mut files = vec![ctx.paths.settings.clone()];
     if let Some(p) = &project {
         files.push(project_settings_local(p));
     }
+    for path in &files {
+        fsutil::reject_symlink(path)?;
+    }
+    if plan
+        .actions
+        .iter()
+        .any(|action| matches!(action, Action::McpAddJson { .. } | Action::McpRemove { .. }))
+    {
+        require_mcp_stdin(ctx)?;
+    }
+    let (id, dir) = new_backup_dir(&ctx.paths)?;
     let mut record = BackupRecord {
         id: id.clone(),
         created_at: time::now_rfc3339(),
@@ -313,6 +338,7 @@ pub fn apply(
         project: project.as_ref().map(|p| p.display().to_string()),
         files: snapshot(&dir, &files)?,
         executed: Vec::new(),
+        reversed_actions: 0,
         reverted_at: None,
     };
     record.save(&dir)?;
@@ -357,11 +383,50 @@ pub fn list_backups(paths: &ClaudePaths) -> Result<Vec<BackupRecord>> {
     };
     let mut out: Vec<BackupRecord> = entries
         .flatten()
-        .filter_map(|e| fsutil::read_json(&e.path().join(RECORD)).ok().flatten())
-        .filter_map(|v| serde_json::from_value(v).ok())
+        .filter_map(|entry| {
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let path = entry.path().join(RECORD);
+            if !fs::symlink_metadata(&path).ok()?.is_file() {
+                return None;
+            }
+            let record: BackupRecord =
+                serde_json::from_value(fsutil::read_json(&path).ok()??).ok()?;
+            (entry.file_name() == record.id.as_str()
+                && record.reversed_actions <= record.executed.len())
+            .then_some(record)
+        })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
+}
+
+fn validate_restore_files(paths: &ClaudePaths, record: &BackupRecord, dir: &Path) -> Result<()> {
+    let project_settings = record
+        .project
+        .as_deref()
+        .map(Path::new)
+        .map(project_settings_local);
+    for file in &record.files {
+        if file.original != paths.settings && Some(&file.original) != project_settings.as_ref() {
+            bail!("backup {} contains an unexpected settings path", record.id);
+        }
+        fsutil::reject_symlink(&file.original)?;
+        if let Some(name) = &file.stored {
+            let mut components = Path::new(name).components();
+            if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                || components.next().is_some()
+                || !fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_file())
+            {
+                bail!(
+                    "backup {} contains a missing or invalid settings copy",
+                    record.id
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn inverse(ex: &Executed) -> Option<Cmd> {
@@ -371,44 +436,40 @@ fn inverse(ex: &Executed) -> Option<Cmd> {
             scope,
             project,
         } => scoped(
-            &["plugin", "uninstall", plugin, "--keep-data"],
+            &["plugin", "uninstall", "--keep-data"],
             scope,
             project,
+            &[plugin],
         ),
         Action::PluginEnable {
             plugin,
             scope,
             project,
-        } => scoped(&["plugin", "disable", plugin], scope, project),
+        } => scoped(&["plugin", "disable"], scope, project, &[plugin]),
         Action::PluginDisable {
             plugin,
             scope,
             project,
-        } => scoped(&["plugin", "enable", plugin], scope, project),
+        } => scoped(&["plugin", "enable"], scope, project, &[plugin]),
         Action::McpAddJson {
             name,
             scope,
             project,
             ..
-        } => scoped(&["mcp", "remove", name], scope, project),
+        } => scoped(&["mcp", "remove"], scope, project, &[name]),
         Action::McpRemove {
             name,
             scope,
             project,
         } => {
             let prev = ex.previous.as_ref()?;
-            let cmd = scoped(&["mcp", "add-json"], scope, project);
-            Cmd {
-                args: [cmd.args, vec![name.clone(), "-".into()]].concat(),
-                ..cmd
-            }
-            .stdin(prev.to_string())
+            scoped(&["mcp", "add-json"], scope, project, &[name, "-"]).stdin(prev.to_string())
         }
         Action::SettingsEnvUpdate { .. } | Action::ProjectLocalSettingsWrite { .. } => return None,
     })
 }
 
-/// Undo a backup: reverse CLI actions (best effort), then restore files.
+/// Undo a backup in reverse order, saving progress for retries.
 pub fn revert(ctx: &Ctx, id: Option<&str>, out: &mut dyn Write) -> Result<String> {
     let backups = list_backups(&ctx.paths)?;
     let mut record = match id {
@@ -430,31 +491,50 @@ pub fn revert(ctx: &Ctx, id: Option<&str>, out: &mut dyn Write) -> Result<String
         );
     }
     let dir = ctx.paths.backups_dir().join(&record.id);
-    let mut failures = Vec::new();
-    for ex in record.executed.iter().rev() {
-        let Some(cmd) = inverse(ex) else { continue };
-        writeln!(out, "← {}", cmd.display())?;
-        if let Err(e) = run_cli(ctx, &cmd) {
-            failures.push(format!("{e:#}"));
+    validate_restore_files(&ctx.paths, &record, &dir)?;
+    if record
+        .executed
+        .iter()
+        .rev()
+        .skip(record.reversed_actions)
+        .any(|entry| matches!(entry.action, Action::McpRemove { .. }) && entry.previous.is_some())
+    {
+        require_mcp_stdin(ctx)?;
+    }
+    for ex in record.executed.iter().rev().skip(record.reversed_actions) {
+        if let Some(cmd) = inverse(ex) {
+            writeln!(out, "← {}", cmd.display())?;
+            run_cli(ctx, &cmd).with_context(|| {
+                format!(
+                    "revert stopped; retry with `loadout revert --backup {}`",
+                    record.id
+                )
+            })?;
         }
+        record.reversed_actions += 1;
+        record.save(&dir)?;
     }
     for f in &record.files {
         match &f.stored {
             Some(name) => fsutil::write_atomic(&f.original, &fs::read(dir.join(name))?)?,
-            None if f.original.exists() => fs::remove_file(&f.original)?,
-            None => {}
+            None => {
+                fsutil::reject_symlink(&f.original)?;
+                fs::remove_file(&f.original)
+                    .or_else(|e| {
+                        if e.kind() == ErrorKind::NotFound {
+                            Ok(())
+                        } else {
+                            Err(e)
+                        }
+                    })
+                    .with_context(|| format!("removing {}", f.original.display()))?;
+            }
         }
         writeln!(out, "restored {}", f.original.display())?;
     }
     record.status = "reverted".into();
     record.reverted_at = Some(time::now_rfc3339());
     record.save(&dir)?;
-    if !failures.is_empty() {
-        bail!(
-            "files restored, but some CLI reversals failed:\n  {}",
-            failures.join("\n  ")
-        );
-    }
     writeln!(out, "reverted {}. {}", record.id, plan::SESSION_NOTE)?;
     Ok(record.id)
 }
@@ -465,6 +545,7 @@ mod tests {
     use crate::runner::{CmdOutput, MockRunner};
     use serde_json::json;
     use std::collections::BTreeMap;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     struct Fixture {
         home: tempfile::TempDir,
@@ -546,6 +627,7 @@ LOCAL = "yes"
         let r = m.resolve(None, Some(f.project.path()), &ctx.paths.home);
         let claude_json_before = fs::read(&ctx.paths.claude_json).unwrap();
         let settings_before = fs::read_to_string(&ctx.paths.settings).unwrap();
+        fs::set_permissions(&ctx.paths.settings, fs::Permissions::from_mode(0o644)).unwrap();
 
         let mut out = Vec::new();
         let outcome = apply(
@@ -568,15 +650,16 @@ LOCAL = "yes"
         assert_eq!(
             cmds,
             [
-                "claude plugin install new@m -s user",
-                "claude plugin disable on@m -s user",
-                "claude mcp remove gone -s user",
-                "claude mcp add-json -s user gh -",
+                "claude --version",
+                "claude plugin install -s user -- new@m",
+                "claude plugin disable -s user -- on@m",
+                "claude mcp remove -s user -- gone",
+                "claude mcp add-json -s user -- gh -",
             ]
         );
-        // Expanded secret goes via stdin, never argv.
-        let add = &runner.calls.borrow()[3];
-        assert!(add.stdin.as_deref().unwrap().contains("Bearer tok123"));
+        let add = &runner.calls.borrow()[4];
+        assert!(add.stdin.as_deref().unwrap().contains("Bearer ${GH_TOKEN}"));
+        assert!(!add.stdin.as_deref().unwrap().contains("tok123"));
         assert!(!add.args.iter().any(|a| a.contains("tok123")));
 
         assert_eq!(
@@ -600,11 +683,17 @@ LOCAL = "yes"
             backups[0].executed[2].previous.as_ref().unwrap()["command"],
             "g"
         );
-        let mode = fs::metadata(ctx.paths.backups_dir().join(&backup_id))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o700);
+        let backup_dir = ctx.paths.backups_dir().join(&backup_id);
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&backup_dir), 0o700);
+        for path in [
+            &ctx.paths.settings,
+            &local_path,
+            &backup_dir.join(RECORD),
+            &backup_dir.join(backups[0].files[0].stored.as_ref().unwrap()),
+        ] {
+            assert_eq!(mode(path), 0o600, "{}", path.display());
+        }
 
         // Revert: inverse CLI actions in reverse order, then file restore.
         let revert_runner = MockRunner::default();
@@ -614,13 +703,14 @@ LOCAL = "yes"
         assert_eq!(
             revert_runner.commands(),
             [
-                "claude mcp remove gh -s user",
-                "claude mcp add-json -s user gone -",
-                "claude plugin enable on@m -s user",
-                "claude plugin uninstall new@m --keep-data -s user",
+                "claude --version",
+                "claude mcp remove -s user -- gh",
+                "claude mcp add-json -s user -- gone -",
+                "claude plugin enable -s user -- on@m",
+                "claude plugin uninstall --keep-data -s user -- new@m",
             ]
         );
-        let readd = &revert_runner.calls.borrow()[1];
+        let readd = &revert_runner.calls.borrow()[2];
         assert_eq!(
             serde_json::from_str::<Value>(readd.stdin.as_deref().unwrap()).unwrap()["env"]["T"],
             "secret"
@@ -641,6 +731,76 @@ LOCAL = "yes"
             revert(&ctx2, Some(&id), &mut Vec::new()).is_err(),
             "double revert refused"
         );
+    }
+
+    #[test]
+    fn apply_refuses_linked_settings_before_backups_or_cli_calls() {
+        for existing_target in [true, false] {
+            let f = Fixture::new();
+            let runner = MockRunner::default();
+            let ctx = f.ctx(&runner, &[("GH_TOKEN", "fixture")]);
+            let m = f.manifest();
+            let r = m.resolve(None, Some(f.project.path()), &ctx.paths.home);
+            let (settings, target) = if existing_target {
+                let target = f.home.path().join("managed-settings.json");
+                fs::rename(&ctx.paths.settings, &target).unwrap();
+                (ctx.paths.settings.clone(), target)
+            } else {
+                let settings = project_settings_local(f.project.path());
+                fs::create_dir_all(settings.parent().unwrap()).unwrap();
+                (settings, f.project.path().join("missing-settings.json"))
+            };
+            let before = fs::read(&target).ok();
+            symlink(&target, &settings).unwrap();
+
+            let err = apply(
+                &ctx,
+                &m,
+                &r,
+                &ApplyOptions {
+                    dry_run: false,
+                    yes: true,
+                },
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("symbolic link"));
+            assert_eq!(fs::read_link(settings).unwrap(), target);
+            assert_eq!(fs::read(target).ok(), before);
+            assert!(!ctx.paths.backups_dir().exists());
+            assert!(runner.commands().is_empty());
+        }
+    }
+
+    #[test]
+    fn revert_refuses_a_settings_link_before_reversing_actions() {
+        let f = Fixture::new();
+        let runner = MockRunner::default();
+        let ctx = f.ctx(&runner, &[("GH_TOKEN", "fixture")]);
+        let m = f.manifest();
+        let r = m.resolve(None, Some(f.project.path()), &ctx.paths.home);
+        apply(
+            &ctx,
+            &m,
+            &r,
+            &ApplyOptions {
+                dry_run: false,
+                yes: true,
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let local = project_settings_local(f.project.path());
+        let target = f.project.path().join("managed-settings.json");
+        fs::rename(&local, &target).unwrap();
+        symlink(&target, &local).unwrap();
+
+        let before = runner.commands();
+        let err = revert(&ctx, None, &mut Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"));
+        assert_eq!(runner.commands(), before);
+        assert_eq!(fs::read_link(local).unwrap(), target);
+        assert_eq!(list_backups(&ctx.paths).unwrap()[0].status, "applied");
     }
 
     #[test]
@@ -736,7 +896,8 @@ LOCAL = "yes"
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("loadout revert --backup"));
-        assert_eq!(runner.calls.borrow().len(), 2);
+        assert!(!format!("{err:#}").contains("nope"));
+        assert_eq!(runner.calls.borrow().len(), 3);
         let b = &list_backups(&ctx.paths).unwrap()[0];
         assert_eq!(b.status, "failed");
         assert_eq!(b.executed.len(), 1);
@@ -745,7 +906,79 @@ LOCAL = "yes"
         revert(&f.ctx(&rr, &[]), None, &mut Vec::new()).unwrap();
         assert_eq!(
             rr.commands(),
-            ["claude plugin uninstall new@m --keep-data -s user"]
+            ["claude plugin uninstall --keep-data -s user -- new@m"]
         );
+    }
+
+    #[test]
+    fn revert_retry_resumes_after_completed_commands() {
+        let f = Fixture::new();
+        let runner = MockRunner::default();
+        let ctx = f.ctx(&runner, &[("GH_TOKEN", "fixture")]);
+        let m = f.manifest();
+        let r = m.resolve(None, None, &ctx.paths.home);
+        apply(
+            &ctx,
+            &m,
+            &r,
+            &ApplyOptions {
+                dry_run: false,
+                yes: true,
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        let failing = MockRunner::with_replies([
+            CmdOutput::ok(""),
+            CmdOutput {
+                code: 1,
+                ..Default::default()
+            },
+        ]);
+        let err = revert(&f.ctx(&failing, &[]), None, &mut Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("retry with"));
+        assert_eq!(list_backups(&ctx.paths).unwrap()[0].status, "applied");
+
+        let retry = MockRunner::default();
+        revert(&f.ctx(&retry, &[]), None, &mut Vec::new()).unwrap();
+        assert_eq!(
+            retry.commands(),
+            [
+                "claude --version",
+                "claude mcp add-json -s user -- gone -",
+                "claude plugin enable -s user -- on@m",
+                "claude plugin uninstall --keep-data -s user -- new@m",
+            ]
+        );
+        assert_eq!(list_backups(&ctx.paths).unwrap()[0].status, "reverted");
+    }
+
+    #[test]
+    fn revert_checks_that_settings_copies_exist_before_running_claude() {
+        let f = Fixture::new();
+        let runner = MockRunner::default();
+        let ctx = f.ctx(&runner, &[("GH_TOKEN", "fixture")]);
+        let m = f.manifest();
+        let r = m.resolve(None, None, &ctx.paths.home);
+        apply(
+            &ctx,
+            &m,
+            &r,
+            &ApplyOptions {
+                dry_run: false,
+                yes: true,
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let record = &list_backups(&ctx.paths).unwrap()[0];
+        let copy = record.files[0].stored.as_ref().unwrap();
+        fs::remove_file(ctx.paths.backups_dir().join(&record.id).join(copy)).unwrap();
+
+        let before = runner.commands();
+        let err = revert(&ctx, None, &mut Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("missing or invalid settings copy"));
+        assert_eq!(runner.commands(), before);
     }
 }

@@ -71,9 +71,7 @@ fn check_shebang(p: &Path, path_var: &OsStr) -> Result<(), String> {
         return Err("empty shebang".into());
     };
     if !is_executable(Path::new(interp)) {
-        return Err(format!(
-            "shebang interpreter `{interp}` not found or not executable"
-        ));
+        return Err("shebang interpreter not found or not executable".into());
     }
     if Path::new(interp).file_name() == Some(OsStr::new("env")) {
         let Some(target) = argv[1..]
@@ -85,10 +83,7 @@ fn check_shebang(p: &Path, path_var: &OsStr) -> Result<(), String> {
         match which(target, path_var) {
             Some(t) if is_executable(&t) => {}
             _ => {
-                return Err(format!(
-                    "shebang `#!{}` needs `{target}`, which is not on the non-interactive PATH",
-                    argv.join(" ")
-                ));
+                return Err("shebang interpreter is not on the non-interactive PATH".into());
             }
         }
     }
@@ -104,36 +99,47 @@ pub fn check(name: &str, spec: &McpSpec, path_var: &OsStr, lookup: &EnvLookup) -
         detail,
     };
     if spec.kind != McpType::Stdio {
+        let endpoint = spec
+            .url
+            .as_deref()
+            .and_then(|value| url::Url::parse(value).ok())
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .map_or_else(
+                || "configured endpoint".into(),
+                |url| url.origin().ascii_serialization(),
+            );
         return h(
             HealthStatus::Http,
             format!(
                 "{} {} (not contacted; offline check)",
                 spec.kind.as_str(),
-                spec.url.as_deref().unwrap_or("")
+                endpoint
             ),
         );
     }
     let Some(raw) = spec.command.as_deref() else {
         return h(HealthStatus::MissingBinary, "no command configured".into());
     };
-    let cmd = secrets::expand(raw, lookup).unwrap_or_else(|_| raw.to_owned());
+    let Ok(cmd) = secrets::expand(raw, lookup) else {
+        return h(
+            HealthStatus::MissingBinary,
+            "command references an unset environment variable".into(),
+        );
+    };
     let Some(path) = which(&cmd, path_var) else {
         return h(
             HealthStatus::MissingBinary,
-            format!("`{cmd}` not found on PATH"),
+            "command not found on PATH".into(),
         );
     };
     if !is_executable(&path) {
         return h(
             HealthStatus::NotExecutable,
-            format!("{} is not executable", path.display()),
+            "command is not executable".into(),
         );
     }
     if let Err(e) = check_shebang(&path, path_var) {
-        return h(
-            HealthStatus::BrokenShebang,
-            format!("{}: {e}", path.display()),
-        );
+        return h(HealthStatus::BrokenShebang, e);
     }
     // `node /abs/script.js`: the script must exist too.
     if let Some(script) = spec.args.first()
@@ -143,12 +149,9 @@ pub fn check(name: &str, spec: &McpSpec, path_var: &OsStr, lookup: &EnvLookup) -
             .is_some_and(|e| SCRIPT_EXTS.iter().any(|x| e == *x))
         && !Path::new(script).exists()
     {
-        return h(
-            HealthStatus::MissingBinary,
-            format!("script {script} not found"),
-        );
+        return h(HealthStatus::MissingBinary, "script not found".into());
     }
-    h(HealthStatus::Ok, path.display().to_string())
+    h(HealthStatus::Ok, "command is executable".into())
 }
 
 #[cfg(test)]
@@ -241,11 +244,11 @@ mod tests {
     #[test]
     fn expands_command_vars() {
         let d = tempfile::tempdir().unwrap();
-        let ok = script(d.path(), "ok", "#!/bin/sh\n", 0o755);
+        script(d.path(), "ok", "#!/bin/sh\n", 0o755);
         let dir = d.path().to_string_lossy().into_owned();
         let lookup = move |k: &str| (k == "DIR").then(|| dir.clone());
         let h = check("s", &stdio("${DIR}/ok"), OsStr::new(""), &lookup);
         assert_eq!(h.status, HealthStatus::Ok, "{}", h.detail);
-        assert_eq!(h.detail, ok.display().to_string());
+        assert_eq!(h.detail, "command is executable");
     }
 }

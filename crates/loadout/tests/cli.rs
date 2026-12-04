@@ -14,6 +14,10 @@ struct Env {
 
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$HOME/claude-calls.log"
+if [ "$1" = "--version" ]; then
+  printf '%s (Claude Code)\n' "${LOADOUT_TEST_CLAUDE_VERSION:-2.1.327}"
+  exit 0
+fi
 for a in "$@"; do
   if [ "$a" = "-" ]; then
     while IFS= read -r line || [ -n "$line" ]; do printf 'stdin: %s\n' "$line" >> "$HOME/claude-calls.log"; done
@@ -197,7 +201,7 @@ fn check_json_ok_schema() {
     assert_eq!(item["source"], "static");
     assert_eq!(
         v["mcpHealth"][0],
-        json!({"name": "ok-server", "status": "ok", "detail": e.home().join("servers/ok-server").display().to_string()})
+        json!({"name": "ok-server", "status": "ok", "detail": "command is executable"})
     );
     let connector = v["items"]
         .as_array()
@@ -278,6 +282,52 @@ fn check_secret_error_exits_1() {
 }
 
 #[test]
+fn check_hides_settings_credentials_and_remote_url_details() {
+    let e = Env::new();
+    e.json(
+        ".claude/settings.json",
+        json!({"env": {"API_KEY": "live-fixture", "LOG_LEVEL": "info"}}),
+    );
+    e.json(
+        ".claude.json",
+        json!({"mcpServers": {"live": {"type": "http", "url": "https://user-fixture@live.example:8443/path-fixture?access_token=query-fixture#fragment-fixture"}}}),
+    );
+    e.manifest(
+        r#"
+[claude.env]
+API_KEY = "manifest-fixture"
+LOG_LEVEL = "debug"
+
+[claude.mcp.planned]
+type = "http"
+url = "https://planned.example/mcp?access_token=planned-fixture"
+"#,
+    );
+
+    for args in [&["check"][..], &["check", "--json"]] {
+        let out = e.run(args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(!stdout(&out).contains("-fixture"));
+    }
+    let (_, report) = e.check_json(&[]);
+    let errors = report["secretErrors"].as_array().unwrap();
+    assert!(errors.iter().any(|error| error["key"] == "API_KEY"));
+    assert!(errors.iter().any(|error| error["key"] == "url"));
+    for host in ["https://live.example:8443", "https://planned.example"] {
+        assert!(report["mcpHealth"].to_string().contains(host));
+    }
+    let drifts = report["drifts"].as_array().unwrap();
+    for (name, expected, actual) in [
+        ("API_KEY", "<redacted>", "<redacted>"),
+        ("LOG_LEVEL", "debug", "info"),
+    ] {
+        let drift = drifts.iter().find(|drift| drift["name"] == name).unwrap();
+        assert_eq!(drift["expected"], expected);
+        assert_eq!(drift["actual"], actual);
+    }
+}
+
+#[test]
 fn check_broken_mcp_shebang_exits_1() {
     let e = Env::new();
     exec(
@@ -350,6 +400,66 @@ fn check_text_output_and_bad_manifest() {
 }
 
 #[test]
+fn plans_and_parse_errors_keep_detected_secrets_out_of_output() {
+    let e = Env::new();
+    e.manifest("[claude.env]\nAPI_KEY = \"plan-fixture\"\n");
+    for args in [&["plan"][..], &["plan", "--json"]] {
+        let out = e.run(args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(stdout(&out).is_empty());
+        assert!(stderr(&out).contains("API_KEY"));
+        assert!(!stderr(&out).contains("plan-fixture"));
+    }
+    e.manifest("[claude.env]\nAPI_KEY = \"malformed-fixture\n");
+    let out = e.run(&["check", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("invalid loadout.toml at line"));
+    assert!(!stderr(&out).contains("malformed-fixture"));
+    assert!(e.calls().is_empty());
+}
+
+#[test]
+fn offline_health_reports_do_not_print_resolved_command_values() {
+    let e = Env::new();
+    e.manifest("[claude.mcp.local]\ncommand = \"${LOCAL_TOOL_PATH}\"\n");
+    let out = e.run_with(
+        &["check", "--json"],
+        &[("LOCAL_TOOL_PATH", "private-path-fixture")],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).contains("command not found on PATH"));
+    assert!(!stdout(&out).contains("private-path-fixture"));
+    assert!(e.calls().is_empty());
+}
+
+#[test]
+fn mcp_version_and_custom_profile_checks_happen_before_changes() {
+    let e = Env::new();
+    e.manifest("[claude.plugins]\n\"new@mk\" = true\n\n[claude.mcp.remote]\ntype = \"http\"\nurl = \"https://example.test/mcp\"\n");
+    let before = fs::read(e.home().join(".claude/settings.json")).unwrap();
+    let out = e.run_with(
+        &["apply", "--yes"],
+        &[("CLAUDE_CONFIG_DIR", "other-profile")],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("custom CLAUDE_CONFIG_DIR"));
+    assert!(e.calls().is_empty());
+
+    let out = e.run_with(
+        &["apply", "--yes"],
+        &[("LOADOUT_TEST_CLAUDE_VERSION", "2.1.285")],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("require Claude Code 2.1.327"));
+    assert_eq!(e.calls(), "--version\n");
+    assert_eq!(
+        fs::read(e.home().join(".claude/settings.json")).unwrap(),
+        before
+    );
+    assert!(!e.home().join(".local/share/loadout-kit/backups").exists());
+}
+
+#[test]
 fn import_is_read_only_and_redacts() {
     let e = Env::new();
     e.json(
@@ -409,6 +519,42 @@ fn import_is_read_only_and_redacts() {
         "{diff}"
     );
     assert_eq!(fs::read_to_string(&p).unwrap(), edited);
+}
+
+#[test]
+fn import_omits_settings_credentials_and_keeps_them_out_of_diff() {
+    let e = Env::new();
+    let project = e.home().join("project");
+    e.json(
+        ".claude/settings.json",
+        json!({"env": {"API_KEY": "global-fixture", "LOG_LEVEL": "debug"}}),
+    );
+    e.json(
+        "project/.claude/settings.local.json",
+        json!({"env": {"DB_PASSWORD": "project-fixture", "PORT": "4000"}}),
+    );
+    e.json(
+        ".claude.json",
+        json!({"mcpServers": {"remote": {"type": "http", "url": "https://example.test/mcp?access_token=url-fixture"}}}),
+    );
+    let args = ["import", "--project", project.to_str().unwrap()];
+    let assert_proposal = |out: Output| {
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(!stdout(&out).contains("-fixture"));
+        assert!(!stderr(&out).contains("-fixture"));
+        assert!(stderr(&out).contains("API_KEY"));
+        assert!(stderr(&out).contains("DB_PASSWORD"));
+        assert!(stdout(&out).contains("${REMOTE_URL}"));
+        assert!(stdout(&out).contains("LOG_LEVEL = \"debug\""));
+        assert!(stdout(&out).contains("PORT = \"4000\""));
+    };
+    assert_proposal(e.run(&args));
+    let old = "[claude.env]\nAPI_KEY = \"old-fixture\"\n";
+    let path = e.manifest(old);
+    let out = e.run(&args);
+    assert!(stderr(&out).contains("without a diff"));
+    assert_proposal(out);
+    assert_eq!(fs::read_to_string(path).unwrap(), old);
 }
 
 #[test]
@@ -509,10 +655,11 @@ REPO_FLAG = "on"
     assert_eq!(
         calls.lines().collect::<Vec<_>>(),
         [
-            "plugin install new@mk -s user",
-            "plugin disable good@mk -s user",
-            "mcp add-json -s user remote -",
-            r#"stdin: {"type":"http","url":"https://example.com/mcp","headers":{"Authorization":"Bearer tok-xyz"}}"#,
+            "--version",
+            "plugin install -s user -- new@mk",
+            "plugin disable -s user -- good@mk",
+            "mcp add-json -s user -- remote -",
+            r#"stdin: {"type":"http","url":"https://example.com/mcp","headers":{"Authorization":"Bearer ${REMOTE_TOKEN}"}}"#,
         ]
     );
     assert_eq!(
@@ -539,9 +686,9 @@ REPO_FLAG = "on"
     assert_eq!(
         e.calls().lines().collect::<Vec<_>>(),
         [
-            "mcp remove remote -s user",
-            "plugin enable good@mk -s user",
-            "plugin uninstall new@mk --keep-data -s user"
+            "mcp remove -s user -- remote",
+            "plugin enable -s user -- good@mk",
+            "plugin uninstall --keep-data -s user -- new@mk"
         ]
     );
     assert!(!project.join(".claude/settings.local.json").exists());

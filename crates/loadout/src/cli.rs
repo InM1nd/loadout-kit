@@ -52,7 +52,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Measure the real Turn-1 prefix with one headless `claude -p` turn
+    /// Run one real Claude API turn to measure the prefix. Uses Claude usage and may start configured plugins, hooks, and MCP servers.
     Probe {
         #[arg(long)]
         manifest: Option<PathBuf>,
@@ -138,6 +138,22 @@ fn json_line(out: &mut dyn Write, v: &impl serde::Serialize) -> Result<()> {
 }
 
 pub fn run(cli: Cli, ctx: &Ctx, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
+    if let Some(dir) = ctx
+        .lookup("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+    {
+        let configured = PathBuf::from(dir);
+        let matches_default = configured == ctx.paths.claude_dir
+            || matches!(
+                (configured.canonicalize(), ctx.paths.claude_dir.canonicalize()),
+                (Ok(configured), Ok(default)) if configured == default
+            );
+        if !matches_default {
+            bail!(
+                "loadout uses the default Claude profile; a custom CLAUDE_CONFIG_DIR is unsupported"
+            );
+        }
+    }
     match cli.command {
         Command::Check { target, json } => {
             let manifest = load_optional(&target.manifest)?;
@@ -221,6 +237,16 @@ pub fn run(cli: Cli, ctx: &Ctx, out: &mut dyn Write, err: &mut dyn Write) -> Res
             if path.exists() {
                 let current = std::fs::read_to_string(&path)
                     .with_context(|| format!("reading {}", path.display()))?;
+                if !Manifest::parse(&current)
+                    .is_ok_and(|manifest| crate::secrets::lint(&manifest).is_empty())
+                {
+                    writeln!(
+                        err,
+                        "warning: existing manifest is invalid or contains possible secrets; printing the full proposal without a diff"
+                    )?;
+                    write!(out, "{}", r.toml)?;
+                    return Ok(0);
+                }
                 let d = import::diff(&current, &r.toml, &path.display().to_string());
                 if d.is_empty() {
                     writeln!(err, "{} already matches the live config", path.display())?;
@@ -240,6 +266,7 @@ pub fn run(cli: Cli, ctx: &Ctx, out: &mut dyn Write, err: &mut dyn Write) -> Res
         }
         Command::Plan { target, json } => {
             let m = load_required(&target.manifest)?;
+            apply::require_clean_manifest(&m)?;
             let r = m.resolve(
                 target.host.as_deref(),
                 target.project.as_deref(),

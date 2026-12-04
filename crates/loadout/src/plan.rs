@@ -34,7 +34,7 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<PathBuf>,
     },
-    /// `spec` keeps `${VAR}` references; they are expanded only at apply time.
+    /// `spec` keeps `${VAR}` references for Claude Code to resolve at runtime.
     McpAddJson {
         name: String,
         scope: String,

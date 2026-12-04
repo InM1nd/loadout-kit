@@ -269,13 +269,12 @@ impl McpSpec {
         Ok(Value::Object(o))
     }
 
-    /// Does the live entry match this spec? `${VAR}` values are compared after
-    /// expansion; when a variable is unset only the key's presence is compared.
+    /// Also accept expanded values stored by older loadout versions.
     /// Returns a human-readable mismatch reason.
     pub fn mismatch(&self, live: &Value, lookup: &EnvLookup) -> Option<String> {
         let other = McpSpec::from_live(live);
         let cmp = |want: &str, got: &str| -> bool {
-            secrets::expand(want, lookup).map_or(true, |w| w == got)
+            want == got || secrets::expand(want, lookup).map_or(true, |w| w == got)
         };
         if self.kind != other.kind {
             return Some(format!(
@@ -375,7 +374,20 @@ fn canonical(p: &Path) -> PathBuf {
 
 impl Manifest {
     pub fn parse(text: &str) -> Result<Self> {
-        let m: Manifest = toml::from_str(text).context("invalid loadout.toml")?;
+        let m: Manifest = toml::from_str(text).map_err(|error: toml::de::Error| {
+            if let Some(span) = error.span() {
+                let line = text
+                    .as_bytes()
+                    .iter()
+                    .take(span.start)
+                    .filter(|&&byte| byte == b'\n')
+                    .count()
+                    + 1;
+                anyhow::anyhow!("invalid loadout.toml at line {line}")
+            } else {
+                anyhow::anyhow!("invalid loadout.toml")
+            }
+        })?;
         m.validate()?;
         Ok(m)
     }
@@ -692,10 +704,9 @@ DEBUG = "1"
         let j = spec.to_claude_json(Some(&set)).unwrap();
         assert_eq!(j["env"]["TOKEN"], "s3cr3t");
         assert!(spec.to_claude_json(Some(&unset)).is_err());
-        assert_eq!(
-            spec.to_claude_json(None).unwrap()["env"]["TOKEN"],
-            "${MY_TOKEN}"
-        );
+        let with_reference = spec.to_claude_json(None).unwrap();
+        assert_eq!(with_reference["env"]["TOKEN"], "${MY_TOKEN}");
+        assert_eq!(spec.mismatch(&with_reference, &set), None);
 
         let live =
             json!({"type": "stdio", "command": "srv", "args": ["--x"], "env": {"TOKEN": "s3cr3t"}});

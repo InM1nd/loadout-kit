@@ -146,12 +146,34 @@ pub fn looks_like_secret(s: &str) -> Option<&'static str> {
     }
     if let Some(i) = lit.find("://")
         && let Some(auth) = lit[i + 3..].split('/').next()
-        && auth.contains('@')
-        && auth.split('@').next().is_some_and(|c| c.contains(':'))
+        && let Some((credentials, _)) = auth.split_once('@')
+        && let Some((username, password)) = credentials.split_once(':')
+        && !(username.is_empty() && password.is_empty())
     {
         return Some("credentials in URL");
     }
     None
+}
+
+pub fn settings_env_secret(key: &str, value: &str) -> Option<&'static str> {
+    url_secret(value).or_else(|| {
+        (is_sensitive_key(key) && !value.trim().is_empty()).then_some("sensitive variable name")
+    })
+}
+
+fn url_secret(value: &str) -> Option<&'static str> {
+    if let Ok(url) = url::Url::parse(&strip_refs(value)) {
+        if !url.username().is_empty() || url.password().is_some_and(|p| !p.is_empty()) {
+            return Some("credentials in URL");
+        }
+        if url.query_pairs().any(|(key, value)| {
+            looks_like_secret(&value).is_some()
+                || (is_sensitive_key(&key) && !value.trim().is_empty())
+        }) {
+            return Some("credentials in URL query");
+        }
+    }
+    looks_like_secret(value)
 }
 
 /// Literal value for a sensitive key, ignoring an auth scheme prefix and refs.
@@ -163,6 +185,25 @@ fn sensitive_literal(value: &str) -> bool {
         .find_map(|s| lit.strip_prefix(s))
         .unwrap_or(lit);
     !rest.trim().is_empty()
+}
+
+fn sensitive_flag(flag: &str) -> bool {
+    flag.strip_prefix("--").is_some_and(is_sensitive_key)
+}
+
+fn argument_secret(args: &[String], index: usize) -> Option<&'static str> {
+    let arg = &args[index];
+    let assigned = arg
+        .split_once('=')
+        .is_some_and(|(flag, value)| sensitive_flag(flag) && sensitive_literal(value));
+    let follows_flag = !arg.starts_with("--")
+        && index.checked_sub(1).is_some_and(|prev| {
+            !args[prev].contains('=') && sensitive_flag(&args[prev]) && sensitive_literal(arg)
+        });
+    if assigned || follows_flag {
+        return Some("literal value for a sensitive argument");
+    }
+    looks_like_secret(arg)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -200,8 +241,8 @@ fn lint_spec(prefix: &str, spec: &McpSpec, out: &mut Vec<SecretError>) {
             }
         }
     }
-    for (i, a) in spec.args.iter().enumerate() {
-        if let Some(kind) = looks_like_secret(a) {
+    for i in 0..spec.args.len() {
+        if let Some(kind) = argument_secret(&spec.args, i) {
             push(
                 prefix.to_owned(),
                 &format!("args[{i}]"),
@@ -209,8 +250,14 @@ fn lint_spec(prefix: &str, spec: &McpSpec, out: &mut Vec<SecretError>) {
             );
         }
     }
-    for (key, v) in [("url", &spec.url), ("command", &spec.command)] {
-        if let Some(kind) = v.as_deref().and_then(looks_like_secret) {
+    for (key, kind) in [
+        ("url", spec.url.as_deref().and_then(url_secret)),
+        (
+            "command",
+            spec.command.as_deref().and_then(looks_like_secret),
+        ),
+    ] {
+        if let Some(kind) = kind {
             push(
                 prefix.to_owned(),
                 key,
@@ -231,15 +278,14 @@ fn lint_layer(
             lint_spec(&format!("{prefix}.mcp.{name}"), s, out);
         }
     }
-    // settings.json env is written verbatim (no ${} expansion), so only
-    // flag raw secret shapes there.
+    // settings.json env is written verbatim and cannot resolve ${VAR}.
     for (k, v) in env {
-        if let Some(kind) = looks_like_secret(v) {
+        if let Some(kind) = settings_env_secret(k, v) {
             out.push(SecretError {
                 path: format!("{prefix}.env"),
                 key: k.clone(),
                 message: format!(
-                    "value looks like a raw secret ({kind}); keep secrets out of loadout.toml"
+                    "value may contain a secret ({kind}); keep this variable outside loadout.toml"
                 ),
             });
         }
@@ -348,10 +394,14 @@ pub fn redact_spec(server: &str, spec: &mut McpSpec) -> Vec<Redaction> {
             });
         }
     }
-    for (i, a) in spec.args.iter_mut().enumerate() {
-        if looks_like_secret(a).is_some() {
+    for i in 0..spec.args.len() {
+        if argument_secret(&spec.args, i).is_some() {
             let var = var_name(&format!("{server}_ARG{i}"));
-            *a = redact_tokens(a, &var);
+            let arg = &mut spec.args[i];
+            *arg = match arg.split_once('=') {
+                Some((flag, _)) if sensitive_flag(flag) => format!("{flag}=${{{var}}}"),
+                _ => redact_tokens(arg, &var),
+            };
             out.push(Redaction {
                 server: server.into(),
                 field: "args".into(),
@@ -361,10 +411,10 @@ pub fn redact_spec(server: &str, spec: &mut McpSpec) -> Vec<Redaction> {
         }
     }
     if let Some(u) = spec.url.as_mut()
-        && looks_like_secret(u).is_some()
+        && url_secret(u).is_some()
     {
         let var = var_name(&format!("{server}_URL"));
-        *u = redact_tokens(u, &var);
+        *u = format!("${{{var}}}");
         out.push(Redaction {
             server: server.into(),
             field: "url".into(),
@@ -419,7 +469,13 @@ mod tests {
         assert!(looks_like_secret("ghp_abcdefghijklmnopqrstuvwxyz0123").is_some());
         assert!(looks_like_secret("--token=ghp_abcdefghijklmnopqrstuvwxyz0123").is_some());
         assert!(looks_like_secret("Bearer abc123").is_some());
-        assert!(looks_like_secret("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U").is_some());
+        let jwt = [
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "exampleSignature",
+        ]
+        .join(".");
+        assert!(looks_like_secret(&jwt).is_some());
         assert!(looks_like_secret("AKIAIOSFODNN7EXAMPLE").is_some());
         assert!(looks_like_secret("https://user:pw@example.com/x").is_some());
         assert!(looks_like_secret("Bearer ${GITHUB_TOKEN}").is_none());
@@ -478,6 +534,43 @@ OPENAI = "sk-abcdefghijklmnopqrstuvwxyz"
             "[claude.mcp.x]\ncommand = \"x\"\nenv = { API_KEY = \"${API_KEY}\", EMPTY_TOKEN = \"\" }\n",
         );
         assert!(lint(&m).is_empty());
+    }
+
+    #[test]
+    fn mcp_arguments_detect_named_credentials() {
+        let mut spec = McpSpec {
+            args: [
+                "--api-key=sample-value",
+                "--password",
+                "sample-value",
+                "--token=${TOKEN}",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..Default::default()
+        };
+        let mut errors = Vec::new();
+        lint_spec("claude.mcp.server", &spec, &mut errors);
+        assert_eq!(
+            errors
+                .iter()
+                .map(|error| error.key.as_str())
+                .collect::<Vec<_>>(),
+            ["args[0]", "args[2]"]
+        );
+        redact_spec("server", &mut spec);
+        assert_eq!(
+            spec.args,
+            [
+                "--api-key=${SERVER_ARG0}",
+                "--password",
+                "${SERVER_ARG2}",
+                "--token=${TOKEN}"
+            ]
+        );
+        errors.clear();
+        lint_spec("claude.mcp.server", &spec, &mut errors);
+        assert!(errors.is_empty());
     }
 
     #[test]
