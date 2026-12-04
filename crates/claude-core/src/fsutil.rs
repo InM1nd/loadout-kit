@@ -65,6 +65,7 @@ pub fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn sha256_known_vector() {
@@ -82,5 +83,7 @@ mod tests {
         write_json_atomic(&p, &serde_json::json!({"x": 1})).unwrap();
         assert_eq!(read_json(&p).unwrap().unwrap()["x"], 1);
         assert_eq!(fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
+        let mode = fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

@@ -242,6 +242,20 @@ mod tests {
     }
 
     #[test]
+    fn http_health_reports_only_redacted_origin() {
+        let spec = McpSpec {
+            kind: McpType::Http,
+            url: Some("https://user:pass@example.com:8443/mcp?access_token=secret#fragment".into()),
+            ..Default::default()
+        };
+        let health = check("s", &spec, OsStr::new(""), &none);
+        assert_eq!(
+            health.detail,
+            "http https://example.com:8443 (not contacted; offline check)"
+        );
+    }
+
+    #[test]
     fn expands_command_vars() {
         let d = tempfile::tempdir().unwrap();
         script(d.path(), "ok", "#!/bin/sh\n", 0o755);

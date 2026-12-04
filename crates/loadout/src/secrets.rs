@@ -574,6 +574,16 @@ OPENAI = "sk-abcdefghijklmnopqrstuvwxyz"
     }
 
     #[test]
+    fn settings_env_flags_sensitive_names_without_known_shapes() {
+        let m = manifest(
+            "[claude.env]\nAPI_KEY = \"abc123\"\nDB_PASSWORD = \"hunter2\"\nPUBLIC_VALUE = \"ok\"\n",
+        );
+        let errs = lint(&m);
+        let keys: Vec<&str> = errs.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["API_KEY", "DB_PASSWORD"]);
+    }
+
+    #[test]
     fn required_vars_collects_refs() {
         let m = manifest(
             "[claude.mcp.x]\ncommand = \"x\"\nargs = [\"${A}\"]\nenv = { K = \"${B}\" }\n[claude.mcp.y]\ntype = \"http\"\nurl = \"https://h/${C}\"\n",
